@@ -1,0 +1,267 @@
+<?php
+
+declare(strict_types=1);
+
+namespace CobreBase;
+
+final class HttpClient
+{
+    public const DEFAULT_BASE_URL = 'https://api.cobrebase.com.br';
+
+    private string $apiKey;
+
+    private string $baseUrl;
+
+    private int $timeoutMs;
+
+    private int $maxAttempts;
+
+    /** @var (callable(string, string, array<string, string>, ?string): array{status: int, body: string, headers?: array<string, string>})|null */
+    private $handler;
+
+    /** @var (callable(int): void)|null */
+    private $sleeper;
+
+    /** @param array<string, mixed>|string $apiKeyOrOptions */
+    public function __construct(array|string $apiKeyOrOptions)
+    {
+        $options = is_string($apiKeyOrOptions) ? ['api_key' => $apiKeyOrOptions] : $apiKeyOrOptions;
+        $apiKey = trim((string) ($options['api_key'] ?? $options['apiKey'] ?? ''));
+        if ($apiKey === '') {
+            throw new CobreBaseError(0, 'authentication_error', 'authentication_error', 'Informe a chave de API (cb_test_... ou cb_live_...).', 'apiKey');
+        }
+        if (! str_starts_with($apiKey, 'cb_test_') && ! str_starts_with($apiKey, 'cb_live_')) {
+            throw new CobreBaseError(0, 'authentication_error', 'authentication_error', 'A chave de API precisa começar com cb_test_ ou cb_live_.', 'apiKey');
+        }
+
+        $baseUrl = (string) ($options['base_url'] ?? $options['baseUrl'] ?? self::DEFAULT_BASE_URL);
+        $this->apiKey = $apiKey;
+        $this->baseUrl = rtrim($baseUrl, '/');
+        $this->timeoutMs = (int) ($options['timeout_ms'] ?? $options['timeoutMs'] ?? 30000);
+        $this->maxAttempts = (int) ($options['max_attempts'] ?? $options['maxAttempts'] ?? 3);
+        $this->handler = $options['handler'] ?? null;
+        $this->sleeper = $options['sleeper'] ?? null;
+    }
+
+    /** @param array<string, mixed> $query
+     * @param array<string, mixed> $options */
+    public function get(string $path, array $query = [], array $options = []): mixed
+    {
+        return $this->request('GET', $path, null, $query, $options);
+    }
+
+    /** @param array<string, mixed> $options */
+    public function post(string $path, mixed $body = null, array $options = []): mixed
+    {
+        return $this->request('POST', $path, $body ?? [], [], $options);
+    }
+
+    /** @param array<string, mixed> $options */
+    public function patch(string $path, mixed $body = null, array $options = []): mixed
+    {
+        return $this->request('PATCH', $path, $body ?? [], [], $options);
+    }
+
+    /** @param array<string, mixed> $query
+     * @param array<string, mixed> $options */
+    public function delete(string $path, array $query = [], array $options = []): mixed
+    {
+        return $this->request('DELETE', $path, null, $query, $options);
+    }
+
+    /**
+     * POST gera a Idempotency-Key uma vez. Rede, 429 e 5xx repetem com essa mesma chave.
+     *
+     * @param array<string, scalar|null> $query
+     * @param array<string, mixed> $options
+     */
+    public function request(string $method, string $path, mixed $body = null, array $query = [], array $options = []): mixed
+    {
+        $idempotencyKey = null;
+        if ($method === 'POST') {
+            $idempotencyKey = $options['idempotency_key'] ?? $options['idempotencyKey'] ?? self::uuid();
+        }
+        $payload = null;
+        if ($body !== null && $method !== 'GET' && $method !== 'DELETE') {
+            $payload = json_encode(self::asJsonObject($body), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+        }
+        $url = $this->url($path, $query);
+        $last = null;
+
+        for ($attempt = 1; $attempt <= $this->maxAttempts; $attempt++) {
+            $headers = [
+                'Authorization' => 'Bearer '.$this->apiKey,
+                'Accept' => 'application/json',
+                'User-Agent' => 'CobreBase-PHP/0.1',
+            ];
+            if ($payload !== null) {
+                $headers['Content-Type'] = 'application/json';
+            }
+            if (is_string($idempotencyKey) && $idempotencyKey !== '') {
+                $headers['Idempotency-Key'] = $idempotencyKey;
+            }
+
+            try {
+                $response = $this->send($method, $url, $headers, $payload);
+            } catch (CobreBaseError $error) {
+                throw $error;
+            } catch (\Throwable $error) {
+                $last = new CobreBaseError(0, 'api_error', 'connection_error', $error->getMessage() !== '' ? $error->getMessage() : 'Falha de rede.', null);
+                if ($attempt === $this->maxAttempts) {
+                    throw $last;
+                }
+                $this->pause($attempt, null);
+                continue;
+            }
+
+            $status = (int) $response['status'];
+            $parsed = $this->decode((string) ($response['body'] ?? ''));
+            if ($status === 429 || $status >= 500) {
+                $last = CobreBaseError::fromResponse($status, $parsed);
+                if ($attempt === $this->maxAttempts) {
+                    throw $last;
+                }
+                $retryAfter = isset($response['headers']['retry-after']) ? (int) $response['headers']['retry-after'] : null;
+                $this->pause($attempt, $retryAfter !== null && $retryAfter > 0 ? $retryAfter : null);
+                continue;
+            }
+            if ($status >= 400) {
+                throw CobreBaseError::fromResponse($status, $parsed);
+            }
+
+            return $parsed;
+        }
+
+        throw $last ?? new CobreBaseError(0, 'api_error', 'api_error', 'Falha de rede.', null);
+    }
+
+    /** @param array<string, scalar|null> $query */
+    private function url(string $path, array $query): string
+    {
+        $path = str_starts_with($path, '/') ? $path : '/'.$path;
+        $url = $this->baseUrl.$path;
+        $pairs = [];
+        foreach ($query as $key => $value) {
+            if ($value === null) {
+                continue;
+            }
+            $pairs[$key] = $value;
+        }
+        if ($pairs === []) {
+            return $url;
+        }
+
+        return $url.(str_contains($url, '?') ? '&' : '?').http_build_query($pairs, '', '&', PHP_QUERY_RFC3986);
+    }
+
+    /**
+     * @param array<string, string> $headers
+     * @return array{status: int, body: string, headers: array<string, string>}
+     */
+    private function send(string $method, string $url, array $headers, ?string $payload): array
+    {
+        if ($this->handler !== null) {
+            $response = ($this->handler)($method, $url, $headers, $payload);
+            $responseHeaders = [];
+            foreach ($response['headers'] ?? [] as $name => $value) {
+                $responseHeaders[strtolower((string) $name)] = (string) $value;
+            }
+
+            return [
+                'status' => (int) $response['status'],
+                'body' => (string) ($response['body'] ?? ''),
+                'headers' => $responseHeaders,
+            ];
+        }
+
+        $ch = curl_init($url);
+        $lines = [];
+        foreach ($headers as $name => $value) {
+            $lines[] = $name.': '.$value;
+        }
+        $curlOptions = [
+            CURLOPT_CUSTOMREQUEST => $method,
+            CURLOPT_HTTPHEADER => $lines,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HEADER => true,
+            CURLOPT_TIMEOUT_MS => $this->timeoutMs,
+            CURLOPT_FOLLOWLOCATION => false,
+        ];
+        if ($payload !== null) {
+            $curlOptions[CURLOPT_POSTFIELDS] = $payload;
+        }
+        curl_setopt_array($ch, $curlOptions);
+        $raw = curl_exec($ch);
+        if ($raw === false) {
+            $message = curl_error($ch);
+            curl_close($ch);
+            throw new \RuntimeException($message !== '' ? $message : 'Falha de rede.');
+        }
+        $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $headerSize = (int) curl_getinfo($ch, CURLINFO_HEADER_SIZE);
+        curl_close($ch);
+
+        return [
+            'status' => $status,
+            'body' => substr($raw, $headerSize),
+            'headers' => self::parseHeaders(substr($raw, 0, $headerSize)),
+        ];
+    }
+
+    private function decode(string $body): mixed
+    {
+        if (trim($body) === '') {
+            return null;
+        }
+        try {
+            return json_decode($body, true, 512, JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
+            throw new CobreBaseError(0, 'api_error', 'api_error', 'A API devolveu um corpo que não é JSON.', null);
+        }
+    }
+
+    private function pause(int $attempt, ?int $retryAfterSeconds): void
+    {
+        if ($this->sleeper !== null) {
+            ($this->sleeper)($attempt, $retryAfterSeconds);
+
+            return;
+        }
+        $ms = $retryAfterSeconds !== null ? min($retryAfterSeconds * 1000, 10000) : min(200 * (2 ** ($attempt - 1)), 2000);
+        usleep($ms * 1000);
+    }
+
+    private static function asJsonObject(mixed $body): mixed
+    {
+        if ($body === []) {
+            return new \stdClass();
+        }
+
+        return $body;
+    }
+
+    /** @return array<string, string> */
+    private static function parseHeaders(string $raw): array
+    {
+        $headers = [];
+        foreach (preg_split("/\r\n|\n|\r/", $raw) ?: [] as $line) {
+            $pos = strpos($line, ':');
+            if ($pos === false) {
+                continue;
+            }
+            $headers[strtolower(trim(substr($line, 0, $pos)))] = trim(substr($line, $pos + 1));
+        }
+
+        return $headers;
+    }
+
+    private static function uuid(): string
+    {
+        $bytes = random_bytes(16);
+        $bytes[6] = chr((ord($bytes[6]) & 0x0f) | 0x40);
+        $bytes[8] = chr((ord($bytes[8]) & 0x3f) | 0x80);
+        $hex = bin2hex($bytes);
+
+        return substr($hex, 0, 8).'-'.substr($hex, 8, 4).'-'.substr($hex, 12, 4).'-'.substr($hex, 16, 4).'-'.substr($hex, 20, 12);
+    }
+}

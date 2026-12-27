@@ -1,0 +1,31 @@
+{
+  "name": "cobrebase/cobrebase",
+  "description": "SDK PHP da Cobre Base. Cobrança com Pix, boleto e cartão.",
+  "type": "library",
+  "license": "MIT",
+  "homepage": "https://cobrebase.com.br/desenvolvedores/sdk/php",
+  "require": {
+    "php": ">=8.2",
+    "ext-curl": "*",
+    "ext-json": "*"
+  },
+  "require-dev": {
+    "phpunit/phpunit": "^11.0"
+  },
+  "autoload": {
+    "psr-4": {
+      "CobreBase\\": "src/"
+    },
+    "classmap": [
+      "src/Resources"
+    ]
+  },
+  "autoload-dev": {
+    "psr-4": {
+      "CobreBase\\Tests\\": "tests/"
+    }
+  },
+  "scripts": {
+    "test": "phpunit"
+  }
+}
