@@ -15,10 +15,7 @@
   "autoload": {
     "psr-4": {
       "CobreBase\\": "src/"
-    },
-    "classmap": [
-      "src/Resources"
-    ]
+    }
   },
   "autoload-dev": {
     "psr-4": {

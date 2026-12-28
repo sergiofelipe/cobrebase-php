@@ -90,6 +90,32 @@ final class HttpClientTest extends TestCase
         $this->assertSame(['criar-ada', 'criar-ada'], $keys);
     }
 
+    public function testRetriesOnlyTheIdempotencyRace(): void
+    {
+        $keys = [];
+        $code = 'idempotency_in_progress';
+        $http = $this->client(function (string $method, string $url, array $headers) use (&$keys, &$code): array {
+            $keys[] = $headers['Idempotency-Key'];
+            if (count($keys) === 2) {
+                return ['status' => 201, 'body' => '{"id":"cus_1"}'];
+            }
+
+            return ['status' => 409, 'body' => json_encode(['error' => ['type' => 'idempotency_error', 'code' => $code, 'message' => 'x', 'param' => null]])];
+        });
+
+        $this->assertSame('cus_1', $http->post('/v1/customers', ['name' => 'Ada'])['id']);
+        $this->assertSame($keys[0], $keys[1]);
+
+        $code = 'idempotency_error';
+        try {
+            $http->post('/v1/customers', ['name' => 'Bia'], ['idempotency_key' => 'ada']);
+            $this->fail('deveria ter lançado');
+        } catch (CobreBaseError $error) {
+            $this->assertSame('idempotency_error', $error->apiCode);
+        }
+        $this->assertCount(3, $keys);
+    }
+
     public function testRejectsKeyWithoutPrefix(): void
     {
         $this->expectException(CobreBaseError::class);

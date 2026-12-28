@@ -26,19 +26,19 @@ final class HttpClient
     public function __construct(array|string $apiKeyOrOptions)
     {
         $options = is_string($apiKeyOrOptions) ? ['api_key' => $apiKeyOrOptions] : $apiKeyOrOptions;
-        $apiKey = trim((string) ($options['api_key'] ?? $options['apiKey'] ?? ''));
+        $apiKey = trim((string) ($options['api_key'] ?? ''));
         if ($apiKey === '') {
-            throw new CobreBaseError(0, 'authentication_error', 'authentication_error', 'Informe a chave de API (cb_test_... ou cb_live_...).', 'apiKey');
+            throw new CobreBaseError(0, 'authentication_error', 'authentication_error', 'Informe a chave de API (cb_test_... ou cb_live_...).', 'api_key');
         }
         if (! str_starts_with($apiKey, 'cb_test_') && ! str_starts_with($apiKey, 'cb_live_')) {
-            throw new CobreBaseError(0, 'authentication_error', 'authentication_error', 'A chave de API precisa começar com cb_test_ ou cb_live_.', 'apiKey');
+            throw new CobreBaseError(0, 'authentication_error', 'authentication_error', 'A chave de API precisa começar com cb_test_ ou cb_live_.', 'api_key');
         }
 
-        $baseUrl = (string) ($options['base_url'] ?? $options['baseUrl'] ?? self::DEFAULT_BASE_URL);
+        $baseUrl = (string) ($options['base_url'] ?? self::DEFAULT_BASE_URL);
         $this->apiKey = $apiKey;
         $this->baseUrl = rtrim($baseUrl, '/');
-        $this->timeoutMs = (int) ($options['timeout_ms'] ?? $options['timeoutMs'] ?? 30000);
-        $this->maxAttempts = (int) ($options['max_attempts'] ?? $options['maxAttempts'] ?? 3);
+        $this->timeoutMs = (int) ($options['timeout_ms'] ?? 30000);
+        $this->maxAttempts = (int) ($options['max_attempts'] ?? 3);
         $this->handler = $options['handler'] ?? null;
         $this->sleeper = $options['sleeper'] ?? null;
     }
@@ -62,6 +62,12 @@ final class HttpClient
         return $this->request('PATCH', $path, $body ?? [], [], $options);
     }
 
+    /** @param array<string, mixed> $options */
+    public function put(string $path, mixed $body = null, array $options = []): mixed
+    {
+        return $this->request('PUT', $path, $body ?? [], [], $options);
+    }
+
     /** @param array<string, mixed> $query
      * @param array<string, mixed> $options */
     public function delete(string $path, array $query = [], array $options = []): mixed
@@ -70,7 +76,7 @@ final class HttpClient
     }
 
     /**
-     * POST gera a Idempotency-Key uma vez. Rede, 429 e 5xx repetem com essa mesma chave.
+     * POST gera a Idempotency-Key uma vez. Rede, 409 de corrida, 429 e 5xx repetem com essa mesma chave.
      *
      * @param array<string, scalar|null> $query
      * @param array<string, mixed> $options
@@ -79,7 +85,7 @@ final class HttpClient
     {
         $idempotencyKey = null;
         if ($method === 'POST') {
-            $idempotencyKey = $options['idempotency_key'] ?? $options['idempotencyKey'] ?? self::uuid();
+            $idempotencyKey = $options['idempotency_key'] ?? self::uuid();
         }
         $payload = null;
         if ($body !== null && $method !== 'GET' && $method !== 'DELETE') {
@@ -92,7 +98,7 @@ final class HttpClient
             $headers = [
                 'Authorization' => 'Bearer '.$this->apiKey,
                 'Accept' => 'application/json',
-                'User-Agent' => 'CobreBase-PHP/0.1',
+                'User-Agent' => 'CobreBase-PHP/'.CobreBase::VERSION,
             ];
             if ($payload !== null) {
                 $headers['Content-Type'] = 'application/json';
@@ -116,8 +122,11 @@ final class HttpClient
 
             $status = (int) $response['status'];
             $parsed = $this->decode((string) ($response['body'] ?? ''));
-            if ($status === 429 || $status >= 500) {
-                $last = CobreBaseError::fromResponse($status, $parsed);
+            $error = $status >= 400 ? CobreBaseError::fromResponse($status, $parsed) : null;
+            // Só o 409 de corrida entra: a mesma chave ainda está em andamento e a resposta sai em instantes.
+            $race = $status === 409 && $error?->apiCode === 'idempotency_in_progress';
+            if ($error !== null && ($race || $status === 429 || $status >= 500)) {
+                $last = $error;
                 if ($attempt === $this->maxAttempts) {
                     throw $last;
                 }
@@ -125,8 +134,8 @@ final class HttpClient
                 $this->pause($attempt, $retryAfter !== null && $retryAfter > 0 ? $retryAfter : null);
                 continue;
             }
-            if ($status >= 400) {
-                throw CobreBaseError::fromResponse($status, $parsed);
+            if ($error !== null) {
+                throw $error;
             }
 
             return $parsed;
@@ -145,7 +154,7 @@ final class HttpClient
             if ($value === null) {
                 continue;
             }
-            $pairs[$key] = $value;
+            $pairs[$key] = is_bool($value) ? ($value ? 'true' : 'false') : $value;
         }
         if ($pairs === []) {
             return $url;
