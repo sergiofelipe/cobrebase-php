@@ -31,8 +31,8 @@ final class PaymentMethods extends Resource
     }
 
     /**
-     * Campos: `provider_token`, `brand`, `last4`, `exp_month`, `exp_year`, `make_default`, `credit_card`,
-     * `credit_card_holder_info`.
+     * Campos: `provider_token`, `brand`, `last4`, `exp_month`, `exp_year`, `make_default`.
+     * Número de cartão e CVV não são aceitos: para um cartão novo, use o checkout.
      *
      * @param array<string, mixed> $params
      * @param array{idempotency_key?: string} $options

@@ -55,7 +55,7 @@ final class Invoices extends Resource
 
     /**
      * Campos: `status`, `due_date`, `payment_method`, `dunning_rule_id`, `late_fees`, `issue_days_before_due`,
-     * `issued_at`, `finalized_at`, `split`, `metadata`.
+     * `split`, `metadata`. `status` aceita `draft`, `open` e `uncollectible`.
      *
      * @param array<string, mixed> $params
      * @return array<string, mixed>

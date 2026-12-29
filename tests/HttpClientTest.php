@@ -39,6 +39,62 @@ final class HttpClientTest extends TestCase
         $this->assertMatchesRegularExpression('/^[0-9a-f-]{36}$/i', (string) $keys[0]);
     }
 
+    public function testSendsUserAgentAndDoesNotRetryPatchOn500(): void
+    {
+        $agents = [];
+        $http = new HttpClient([
+            'api_key' => 'cb_test_secret',
+            'base_url' => 'http://api.test',
+            'max_network_retries' => 3,
+            'sleeper' => static function (): void {},
+            'handler' => function (string $method, string $url, array $headers) use (&$agents): array {
+                $agents[] = $headers['User-Agent'] ?? null;
+
+                return ['status' => 500, 'body' => '{"error":{"type":"api_error","code":"api_error","message":"boom","param":null}}'];
+            },
+        ]);
+
+        try {
+            $http->patch('/v1/customers/cus_1', ['name' => 'Ada']);
+            $this->fail('Deveria lançar.');
+        } catch (CobreBaseError $error) {
+            $this->assertSame(500, $error->status);
+        }
+        $this->assertCount(1, $agents);
+        $this->assertStringStartsWith('CobreBase-PHP/', (string) $agents[0]);
+    }
+
+    public function testHtmlErrorPageAndTimeoutKeepTheirMeaning(): void
+    {
+        $http = new HttpClient([
+            'api_key' => 'cb_test_secret',
+            'base_url' => 'http://api.test',
+            'max_network_retries' => 0,
+            'handler' => static fn (): array => ['status' => 403, 'body' => '<html>error code: 1010</html>'],
+        ]);
+        try {
+            $http->get('/v1/customers');
+            $this->fail('Deveria lançar.');
+        } catch (CobreBaseError $error) {
+            $this->assertSame(403, $error->status);
+        }
+
+        $slow = new HttpClient([
+            'api_key' => 'cb_test_secret',
+            'base_url' => 'http://api.test',
+            'max_network_retries' => 0,
+            'handler' => static function (): array {
+                throw new \CobreBase\TimeoutException('lento');
+            },
+        ]);
+        try {
+            $slow->get('/v1/customers');
+            $this->fail('Deveria lançar.');
+        } catch (CobreBaseError $error) {
+            $this->assertSame('timeout', $error->apiCode);
+        }
+    }
+
     public function testDoesNotRetry422AndSkipsIdempotencyKeyOnGet(): void
     {
         $calls = [];

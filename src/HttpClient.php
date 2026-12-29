@@ -38,7 +38,10 @@ final class HttpClient
         $this->apiKey = $apiKey;
         $this->baseUrl = rtrim($baseUrl, '/');
         $this->timeoutMs = (int) ($options['timeout_ms'] ?? 30000);
-        $this->maxAttempts = (int) ($options['max_attempts'] ?? 3);
+        // `max_network_retries` são as tentativas extras, como nos SDKs de TypeScript e Python. `max_attempts` (total) ainda é aceito.
+        $this->maxAttempts = array_key_exists('max_network_retries', $options)
+            ? 1 + max(0, (int) $options['max_network_retries'])
+            : max(1, (int) ($options['max_attempts'] ?? 3));
         $this->handler = $options['handler'] ?? null;
         $this->sleeper = $options['sleeper'] ?? null;
     }
@@ -112,8 +115,16 @@ final class HttpClient
             } catch (CobreBaseError $error) {
                 throw $error;
             } catch (\Throwable $error) {
-                $last = new CobreBaseError(0, 'api_error', 'connection_error', $error->getMessage() !== '' ? $error->getMessage() : 'Falha de rede.', null);
-                if ($attempt === $this->maxAttempts) {
+                $timedOut = $error instanceof TimeoutException;
+                $last = new CobreBaseError(
+                    0,
+                    'api_error',
+                    $timedOut ? 'timeout' : 'connection_error',
+                    $timedOut ? 'Timeout após '.$this->timeoutMs.'ms.' : ($error->getMessage() !== '' ? $error->getMessage() : 'Falha de rede.'),
+                    null,
+                );
+                // PATCH, PUT e DELETE não levam chave de idempotência: se a resposta se perdeu, repetir pode aplicar duas vezes.
+                if ($attempt === $this->maxAttempts || ! in_array($method, ['GET', 'POST'], true)) {
                     throw $last;
                 }
                 $this->pause($attempt, null);
@@ -121,11 +132,13 @@ final class HttpClient
             }
 
             $status = (int) $response['status'];
-            $parsed = $this->decode((string) ($response['body'] ?? ''));
-            $error = $status >= 400 ? CobreBaseError::fromResponse($status, $parsed) : null;
+            $parsed = $this->decode((string) ($response['body'] ?? ''), $status);
+            // A API não redireciona: um 3xx é erro.
+            $error = $status >= 300 ? CobreBaseError::fromResponse($status, $parsed) : null;
             // Só o 409 de corrida entra: a mesma chave ainda está em andamento e a resposta sai em instantes.
             $race = $status === 409 && $error?->apiCode === 'idempotency_in_progress';
-            if ($error !== null && ($race || $status === 429 || $status >= 500)) {
+            $safe = in_array($method, ['GET', 'POST'], true);
+            if ($error !== null && ($status === 429 || ($safe && ($race || $status >= 500)))) {
                 $last = $error;
                 if ($attempt === $this->maxAttempts) {
                     throw $last;
@@ -203,7 +216,11 @@ final class HttpClient
         $raw = curl_exec($ch);
         if ($raw === false) {
             $message = curl_error($ch);
+            $timedOut = curl_errno($ch) === CURLE_OPERATION_TIMEDOUT;
             curl_close($ch);
+            if ($timedOut) {
+                throw new TimeoutException($message !== '' ? $message : 'Timeout.');
+            }
             throw new \RuntimeException($message !== '' ? $message : 'Falha de rede.');
         }
         $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
@@ -217,7 +234,7 @@ final class HttpClient
         ];
     }
 
-    private function decode(string $body): mixed
+    private function decode(string $body, int $status = 200): mixed
     {
         if (trim($body) === '') {
             return null;
@@ -225,6 +242,10 @@ final class HttpClient
         try {
             return json_decode($body, true, 512, JSON_THROW_ON_ERROR);
         } catch (\JsonException) {
+            // Página de erro de um proxy no caminho: vale o status, não o corpo.
+            if ($status >= 300) {
+                return null;
+            }
             throw new CobreBaseError(0, 'api_error', 'api_error', 'A API devolveu um corpo que não é JSON.', null);
         }
     }
@@ -236,7 +257,7 @@ final class HttpClient
 
             return;
         }
-        $ms = $retryAfterSeconds !== null ? min($retryAfterSeconds * 1000, 10000) : min(200 * (2 ** ($attempt - 1)), 2000);
+        $ms = $retryAfterSeconds !== null ? min($retryAfterSeconds * 1000, 60000) : min(200 * (2 ** ($attempt - 1)), 5000);
         usleep($ms * 1000);
     }
 
